@@ -64,6 +64,8 @@ jobs:
           test -s ../worker-url.txt || { echo "no workers.dev URL found in deploy output"; exit 1; }
       - name: measure edge CPU
         if: env.CF_TOKEN != ''
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ env.CF_TOKEN }}
         run: |
           URL=$(cat worker-url.txt)
           echo "worker: $URL"
@@ -74,31 +76,50 @@ jobs:
             [ "$CODE" = "200" ] && break
             sleep 10
           done
-          echo "--- diag: tiny POST /bench ---"
-          curl -s -i -X POST -H "Authorization: Bearer ci-bench-token" -d 'x' "$URL/bench" | head -20
-          echo "--- diag: 1MB POST /bench (headers only) ---"
-          curl -s -i -X POST -H "Authorization: Bearer ci-bench-token" --data-binary "@benchmark/payloads/chat-1MB.json" "$URL/bench" -o /tmp/bench1mb.txt | head -5
-          head -c 500 /tmp/bench1mb.txt
-          echo
+          # NOTE: performance.now() inside the Worker reads 0 for pure compute
+          # (Workers freeze timers unless I/O occurs — Spectre mitigation), so
+          # real CPU comes from the platform's own accounting via wrangler tail.
+          npx -y wrangler@latest tail opencode-go-policy-bench --format json > tail.jsonl 2>tail.err &
+          TAIL_PID=$!
+          sleep 8
           {
-            echo "# Workers edge CPU (measured by the worker itself via performance.now)"
+            echo "# Workers edge CPU (platform accounting via wrangler tail)"
             echo
-            echo "| payload | cpuMs | inBytes | outBytes | redactions |"
-            echo "|---|---|---|---|---|"
-            for size in 1MB 4MB 5MB; do
-              for i in 1 2 3; do
-                curl -s --retry 3 --retry-delay 5 -X POST \
-                  -H "Authorization: Bearer ci-bench-token" \
-                  --data-binary "@benchmark/payloads/chat-${size}.json" \
-                  "$URL/bench" | node -e "
-                    let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{
-                      const j=JSON.parse(d);
-                      console.log('| ${size} | ' + j.cpuMs + ' | ' + j.inBytes + ' | ' + j.outBytes + ' | ' + j.redactions + ' |');
-                    })"
-              done
+            echo "| payload | cpuTime (ms, per request) | outcome |"
+            echo "|---|---|---|"
+          } > benchmark-results-workers.md
+          for size in 1MB 4MB 5MB; do
+            for i in 1 2 3; do
+              RESP=$(curl -s -X POST \
+                -H "Authorization: Bearer ci-bench-token" \
+                --data-binary "@benchmark/payloads/chat-${size}.json" \
+                "$URL/bench?size=${size}&run=${i}")
+              echo "  $size/$i -> $RESP"
             done
-          } | tee benchmark-results-workers.md
-          grep -q "| 1MB |" benchmark-results-workers.md || { echo "no bench data rows produced"; exit 1; }
+            sleep 3
+          done
+          sleep 8
+          kill $TAIL_PID 2>/dev/null || true
+          sleep 2
+          echo "--- tail.err ---"; head -5 tail.err
+          node -e "
+            const fs = require('fs');
+            const lines = fs.readFileSync('tail.jsonl','utf8').split('\n').filter(l => l.trim().startsWith('{'));
+            const rows = [];
+            for (const line of lines) {
+              try {
+                const e = JSON.parse(line);
+                const url = e.event?.request?.url || '';
+                const m = url.match(/size=([0-9]+MB)&run=([0-9])/);
+                if (!m) continue;
+                rows.push({ size: m[1], run: m[2], cpuMs: (e.cpuTime ?? 0) / 1000, outcome: e.outcome });
+              } catch {}
+            }
+            rows.sort((a, b) => ['1MB','4MB','5MB'].indexOf(a.size) - ['1MB','4MB','5MB'].indexOf(b.size) || a.run - b.run);
+            for (const r of rows) console.log('| ' + r.size + ' | ' + r.cpuMs.toFixed(1) + ' | ' + r.outcome + ' |');
+            fs.appendFileSync('benchmark-results-workers.md', rows.map(r => '| ' + r.size + ' | ' + r.cpuMs.toFixed(1) + ' | ' + r.outcome + ' |').join('\n') + '\n');
+          "
+          grep -q "| 1MB |" benchmark-results-workers.md || { echo "no tail rows parsed"; cat tail.jsonl | head -5; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
