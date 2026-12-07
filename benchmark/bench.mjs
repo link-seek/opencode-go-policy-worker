@@ -88,8 +88,14 @@ const supportsModifiers = (() => {
     return false
   }
 })()
-const toJs = (p) => (p.startsWith("(?i)") && supportsModifiers ? `(?i:${p.slice(4)})` : p).replaceAll("(?-u:\\b)", "\\b")
-const jsFlags = (p) => (p.startsWith("(?i)") && !supportsModifiers ? "gi" : "g")
+// (?i) / (?i-u) prefixes -> JS modifier group or "i" flag; (?-u:\b) -> \b (JS \b is ASCII)
+const toJs = (p) => {
+  let out = p
+  if (out.startsWith("(?i-u)")) out = supportsModifiers ? `(?i:${out.slice(6)})` : out.slice(6)
+  else if (out.startsWith("(?i)")) out = supportsModifiers ? `(?i:${out.slice(4)})` : out.slice(4)
+  return out.replaceAll("(?-u:\\b)", "\\b")
+}
+const jsFlags = (p) => (p.startsWith("(?i") && !supportsModifiers ? "gi" : "g")
 const jsRegexes = rules.map((r) => new RegExp(toJs(r.pattern), jsFlags(r.pattern)))
 const jsCombined = supportsModifiers
   ? new RegExp(`(?:${rules.map((r) => `(${toJs(r.pattern)})`).join("|")})`, "g")

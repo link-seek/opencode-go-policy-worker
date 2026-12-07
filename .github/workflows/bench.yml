@@ -60,8 +60,11 @@ jobs:
           cd worker
           set -o pipefail
           npx -y wrangler@latest whoami || true
-          curl -s -H "Authorization: Bearer $CF_TOKEN" "https://api.cloudflare.com/client/v4/accounts/47ce24ced58f17c9fb15351adcbe67d4/workers/subscription" | head -c 400 || true
-          echo
+          for ep in "workers/subscriptions" "workers/subscription" "subscriptions"; do
+            echo "--- GET /accounts/47ce24ced58f17c9fb15351adcbe67d4/$ep ---"
+            curl -s -H "Authorization: Bearer $CF_TOKEN" "https://api.cloudflare.com/client/v4/accounts/47ce24ced58f17c9fb15351adcbe67d4/$ep" | head -c 400
+            echo
+          done
           npx -y wrangler@latest deploy --name opencode-go-policy-bench --var GATEWAY_TOKEN:ci-bench-token 2>&1 | tee deploy.log
           grep -oE 'https://[a-z0-9.-]+\.workers\.dev' deploy.log | head -1 > ../worker-url.txt
           test -s ../worker-url.txt || { echo "no workers.dev URL found in deploy output"; exit 1; }
