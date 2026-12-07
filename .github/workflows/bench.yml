@@ -74,6 +74,12 @@ jobs:
             [ "$CODE" = "200" ] && break
             sleep 10
           done
+          echo "--- diag: tiny POST /bench ---"
+          curl -s -i -X POST -H "Authorization: Bearer ci-bench-token" -d 'x' "$URL/bench" | head -20
+          echo "--- diag: 1MB POST /bench (headers only) ---"
+          curl -s -i -X POST -H "Authorization: Bearer ci-bench-token" --data-binary "@benchmark/payloads/chat-1MB.json" "$URL/bench" -o /tmp/bench1mb.txt | head -5
+          head -c 500 /tmp/bench1mb.txt
+          echo
           {
             echo "# Workers edge CPU (measured by the worker itself via performance.now)"
             echo
@@ -92,7 +98,7 @@ jobs:
               done
             done
           } | tee benchmark-results-workers.md
-          grep -q "cpuMs" benchmark-results-workers.md || { echo "no bench data rows produced"; exit 1; }
+          grep -q "| 1MB |" benchmark-results-workers.md || { echo "no bench data rows produced"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
