@@ -3,7 +3,7 @@ main = "src/index.ts"
 compatibility_date = "2026-12-08"
 
 rules = [
-  { type = "Wasm", globs = ["**/*.wasm"] },
+  { type = "CompiledWasm", globs = ["**/*.wasm"] },
   { type = "Text", globs = ["**/*.txt"] },
 ]
 

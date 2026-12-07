@@ -78,13 +78,22 @@ function redactStream(bytes, chunkSize, onChunk) {
 
 // ---------- JS engines ----------
 // Rust regex: (?i) prefix and (?-u:\b) ASCII boundaries; JS equivalents:
-// (?i) -> ES2025 modifier group (?i:...); (?-u:\b) -> plain \b (JS \b is ASCII)
-const toJs = (p) =>
-  p.startsWith("(?i)")
-    ? `(?i:${p.slice(4)})`
-    : p.replaceAll("(?-u:\\b)", "\\b")
-const jsRegexes = rules.map((r) => new RegExp(toJs(r.pattern), "g"))
-const jsCombined = new RegExp(`(?:${rules.map((r) => `(${toJs(r.pattern)})`).join("|")})`, "g")
+// (?i) -> ES2025 modifier group (?i:...) when supported, else "i" flag;
+// (?-u:\b) -> plain \b (JS \b is ASCII)
+const supportsModifiers = (() => {
+  try {
+    new RegExp("(?i:a)")
+    return true
+  } catch {
+    return false
+  }
+})()
+const toJs = (p) => (p.startsWith("(?i)") && supportsModifiers ? `(?i:${p.slice(4)})` : p).replaceAll("(?-u:\\b)", "\\b")
+const jsFlags = (p) => (p.startsWith("(?i)") && !supportsModifiers ? "gi" : "g")
+const jsRegexes = rules.map((r) => new RegExp(toJs(r.pattern), jsFlags(r.pattern)))
+const jsCombined = supportsModifiers
+  ? new RegExp(`(?:${rules.map((r) => `(${toJs(r.pattern)})`).join("|")})`, "g")
+  : null
 
 function js15pass(str) {
   let out = str
@@ -92,6 +101,7 @@ function js15pass(str) {
   return out
 }
 function jsCombinedPass(str) {
+  if (!jsCombined) return null
   return str.replace(jsCombined, MASK)
 }
 
@@ -144,10 +154,11 @@ for (const size of sizes) {
 
   const jsOut = js15pass(bodyStr)
   const jsCombOut = jsCombinedPass(bodyStr)
+  void jsOut
 
   const t = {}
   t["js-15pass"] = measure(() => js15pass(bodyStr), { warmup: 1, runs: 5 })
-  t["js-combined"] = measure(() => jsCombinedPass(bodyStr), { warmup: 1, runs: 5 })
+  if (jsCombined) t["js-combined"] = measure(() => jsCombinedPass(bodyStr), { warmup: 1, runs: 5 })
   t["wasm-full"] = measure(() => redactAll(body), { warmup: 2, runs: 10 })
   t["wasm-stream"] = measure(() => redactStream(body, 65536), { warmup: 2, runs: 10 })
 

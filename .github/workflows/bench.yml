@@ -17,7 +17,7 @@ jobs:
         run: cargo build --release --target wasm32-unknown-unknown --manifest-path engine/Cargo.toml
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: generate payloads
         run: |
           node benchmark/gen-rules-txt.mjs
@@ -47,7 +47,7 @@ jobs:
           cp benchmark/rules.txt worker/rules.txt
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: generate payloads
         run: |
           node benchmark/gen-rules-txt.mjs
@@ -58,8 +58,10 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ env.CF_TOKEN }}
         run: |
           cd worker
+          set -o pipefail
           npx -y wrangler@latest deploy --name opencode-go-policy-bench --var GATEWAY_TOKEN:ci-bench-token 2>&1 | tee deploy.log
-          grep -oE 'https://[a-z0-9-]+\.workers\.dev' deploy.log | head -1 > ../worker-url.txt || true
+          grep -oE 'https://[a-z0-9-]+\.workers\.dev' deploy.log | head -1 > ../worker-url.txt
+          test -s ../worker-url.txt || { echo "no workers.dev URL found in deploy output"; exit 1; }
       - name: measure edge CPU
         if: env.CF_TOKEN != ''
         run: |
