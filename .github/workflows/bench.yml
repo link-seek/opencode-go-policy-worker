@@ -1,0 +1,93 @@
+name: bench
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  bench-node:
+    name: benchmark (node, GH runner)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: build wasm engine
+        run: cargo build --release --target wasm32-unknown-unknown --manifest-path engine/Cargo.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: generate payloads
+        run: |
+          node benchmark/gen-rules-txt.mjs
+          node benchmark/gen-payload.mjs
+      - name: run benchmark
+        run: node benchmark/bench.mjs | tee benchmark-results-node.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results-node
+          path: benchmark-results-node.md
+
+  bench-workers:
+    name: benchmark (real Workers edge CPU)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: build + stage worker
+        run: |
+          cargo build --release --target wasm32-unknown-unknown --manifest-path engine/Cargo.toml
+          cp engine/target/wasm32-unknown-unknown/release/policy_engine.wasm worker/engine.wasm
+          cp benchmark/rules.txt worker/rules.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: generate payloads
+        run: |
+          node benchmark/gen-rules-txt.mjs
+          node benchmark/gen-payload.mjs
+      - name: deploy throwaway worker
+        if: ${{ secrets.CF_PARENT_TOKEN != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_PARENT_TOKEN }}
+        run: |
+          cd worker
+          npx -y wrangler@latest deploy --name opencode-go-policy-bench --var GATEWAY_TOKEN:ci-bench-token 2>&1 | tee deploy.log
+          grep -oE 'https://[a-z0-9-]+\.workers\.dev' deploy.log | head -1 > ../worker-url.txt || true
+      - name: measure edge CPU
+        if: ${{ secrets.CF_PARENT_TOKEN != '' }}
+        run: |
+          URL=$(cat worker-url.txt)
+          echo "worker: $URL"
+          {
+            echo "# Workers edge CPU (measured by the worker itself via performance.now)"
+            echo
+            echo "| payload | cpuMs | inBytes | outBytes | redactions |"
+            echo "|---|---|---|---|---|"
+            for size in 1MB 4MB 5MB; do
+              for i in 1 2 3; do
+                curl -s -X POST \
+                  -H "Authorization: Bearer ci-bench-token" \
+                  --data-binary "@benchmark/payloads/chat-${size}.json" \
+                  "$URL/bench" | node -e "
+                    let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{
+                      const j=JSON.parse(d);
+                      console.log('| ${size} | ' + j.cpuMs + ' | ' + j.inBytes + ' | ' + j.outBytes + ' | ' + j.redactions + ' |');
+                    })"
+              done
+            done
+          } | tee benchmark-results-workers.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results-workers
+          path: benchmark-results-workers.md
+      - name: cleanup (delete throwaway worker)
+        if: always() && ${{ secrets.CF_PARENT_TOKEN != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_PARENT_TOKEN }}
+        run: npx -y wrangler@latest delete --name opencode-go-policy-bench --force || true

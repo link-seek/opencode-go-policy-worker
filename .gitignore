@@ -1,0 +1,6 @@
+engine/target/
+worker/dist/
+benchmark/payloads/
+node_modules/
+.wrangler/
+*.log

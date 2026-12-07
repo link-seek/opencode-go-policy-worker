@@ -1,0 +1,14 @@
+name = "opencode-go-policy-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-08"
+
+rules = [
+  { type = "Wasm", globs = ["**/*.wasm"] },
+  { type = "Text", globs = ["**/*.txt"] },
+]
+
+[vars]
+# UPSTREAM_BASE = "https://opencode.ai/zen/go/v1"
+# GATEWAY_TOKEN = "set-me"
+# RULES_URL = "https://pub-xxx.r2.dev/rules.json"
+MAX_BODY_BYTES = "20971520"
