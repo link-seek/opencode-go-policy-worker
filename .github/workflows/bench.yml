@@ -60,7 +60,7 @@ jobs:
           cd worker
           set -o pipefail
           npx -y wrangler@latest deploy --name opencode-go-policy-bench --var GATEWAY_TOKEN:ci-bench-token 2>&1 | tee deploy.log
-          grep -oE 'https://[a-z0-9-]+\.workers\.dev' deploy.log | head -1 > ../worker-url.txt
+          grep -oE 'https://[a-z0-9.-]+\.workers\.dev' deploy.log | head -1 > ../worker-url.txt
           test -s ../worker-url.txt || { echo "no workers.dev URL found in deploy output"; exit 1; }
       - name: measure edge CPU
         if: env.CF_TOKEN != ''
