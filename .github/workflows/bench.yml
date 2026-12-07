@@ -85,12 +85,12 @@ jobs:
           {
             echo "# Workers edge CPU (platform accounting via wrangler tail)"
             echo
-            echo "| payload | cpuTime (ms, per request) | outcome |"
+            echo "| request | cpuTime (raw) | wallTime (raw) | outcome |"
             echo "|---|---|---|"
           } > benchmark-results-workers.md
           for size in 1MB 4MB 5MB; do
             for i in 1 2 3; do
-              RESP=$(curl -s -X POST \
+              RESP=$(curl -s --retry 4 --retry-delay 3 --retry-all-errors -X POST \
                 -H "Authorization: Bearer ci-bench-token" \
                 --data-binary "@benchmark/payloads/chat-${size}.json" \
                 "$URL/bench?size=${size}&run=${i}")
@@ -104,22 +104,34 @@ jobs:
           echo "--- tail.err ---"; head -5 tail.err
           node -e "
             const fs = require('fs');
-            const lines = fs.readFileSync('tail.jsonl','utf8').split('\n').filter(l => l.trim().startsWith('{'));
+            const text = fs.readFileSync('tail.jsonl', 'utf8');
+            // wrangler tail --format json pretty-prints each event; brace-balance parse
+            function* objects(s) {
+              let depth = 0, start = -1, inStr = false, esc = false;
+              for (let i = 0; i < s.length; i++) {
+                const c = s[i];
+                if (inStr) { if (esc) esc = false; else if (c === '\\\\') esc = true; else if (c === '\"') inStr = false; continue; }
+                if (c === '\"') { inStr = true; continue; }
+                if (c === '{') { if (depth === 0) start = i; depth++; }
+                else if (c === '}') { depth--; if (depth === 0) yield s.slice(start, i + 1); }
+              }
+            }
             const rows = [];
-            for (const line of lines) {
+            for (const chunk of objects(text)) {
               try {
-                const e = JSON.parse(line);
+                const e = JSON.parse(chunk);
                 const url = e.event?.request?.url || '';
                 const m = url.match(/size=([0-9]+MB)&run=([0-9])/);
                 if (!m) continue;
-                rows.push({ size: m[1], run: m[2], cpuMs: (e.cpuTime ?? 0) / 1000, outcome: e.outcome });
+                rows.push({ size: m[1], run: m[2], cpu: e.cpuTime, wall: e.wallTime, outcome: e.outcome });
               } catch {}
             }
             rows.sort((a, b) => ['1MB','4MB','5MB'].indexOf(a.size) - ['1MB','4MB','5MB'].indexOf(b.size) || a.run - b.run);
-            for (const r of rows) console.log('| ' + r.size + ' | ' + r.cpuMs.toFixed(1) + ' | ' + r.outcome + ' |');
-            fs.appendFileSync('benchmark-results-workers.md', rows.map(r => '| ' + r.size + ' | ' + r.cpuMs.toFixed(1) + ' | ' + r.outcome + ' |').join('\n') + '\n');
+            const lines = rows.map(r => '| ' + r.size + '/' + r.run + ' | ' + r.cpu + ' | ' + (r.wall ?? '?') + ' | ' + r.outcome + ' |');
+            if (lines.length === 0) { console.log('no tail rows parsed; raw head:'); console.log(text.slice(0, 800)); process.exit(1); }
+            fs.appendFileSync('benchmark-results-workers.md', lines.join('\n') + '\n');
+            for (const l of lines) console.log(l);
           "
-          grep -q "| 1MB |" benchmark-results-workers.md || { echo "no tail rows parsed"; cat tail.jsonl | head -5; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
