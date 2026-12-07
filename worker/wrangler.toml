@@ -1,6 +1,7 @@
 name = "opencode-go-policy-worker"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
+workers_dev = true
 
 rules = [
   { type = "CompiledWasm", globs = ["**/*.wasm"] },
