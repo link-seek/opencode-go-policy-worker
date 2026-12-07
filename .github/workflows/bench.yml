@@ -33,6 +33,8 @@ jobs:
     name: benchmark (real Workers edge CPU)
     runs-on: ubuntu-latest
     continue-on-error: true
+    env:
+      CF_TOKEN: ${{ secrets.CF_PARENT_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -51,15 +53,15 @@ jobs:
           node benchmark/gen-rules-txt.mjs
           node benchmark/gen-payload.mjs
       - name: deploy throwaway worker
-        if: ${{ secrets.CF_PARENT_TOKEN != '' }}
+        if: env.CF_TOKEN != ''
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_PARENT_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ env.CF_TOKEN }}
         run: |
           cd worker
           npx -y wrangler@latest deploy --name opencode-go-policy-bench --var GATEWAY_TOKEN:ci-bench-token 2>&1 | tee deploy.log
           grep -oE 'https://[a-z0-9-]+\.workers\.dev' deploy.log | head -1 > ../worker-url.txt || true
       - name: measure edge CPU
-        if: ${{ secrets.CF_PARENT_TOKEN != '' }}
+        if: env.CF_TOKEN != ''
         run: |
           URL=$(cat worker-url.txt)
           echo "worker: $URL"
@@ -87,7 +89,7 @@ jobs:
           name: benchmark-results-workers
           path: benchmark-results-workers.md
       - name: cleanup (delete throwaway worker)
-        if: always() && ${{ secrets.CF_PARENT_TOKEN != '' }}
+        if: always() && env.CF_TOKEN != ''
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_PARENT_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ env.CF_TOKEN }}
         run: npx -y wrangler@latest delete --name opencode-go-policy-bench --force || true
