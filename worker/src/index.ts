@@ -25,6 +25,33 @@ interface EngineExports {
 
 const MASK = "***"
 
+/// Headers that must not reach the upstream: client identity (privacy) and
+/// Cloudflare ingress metadata (meaningless after the hop).
+const FORWARD_DROP = [
+  // client IP / proxy chains (present when the client or an intermediate proxy set them)
+  "cf-connecting-ip",
+  "cf-connecting-ipv6",
+  "cf-ipcountry",
+  "cf-pseudo-ipv4",
+  "true-client-ip",
+  "x-real-ip",
+  "x-client-ip",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "forwarded",
+  // Cloudflare hop metadata
+  "cf-ray",
+  "cf-visitor",
+  "cf-worker",
+  "cf-ew-via",
+  "cf-request-id",
+  "cdn-loop",
+  // credentials the upstream has no business receiving
+  "cookie",
+  "referer",
+]
+
 const instance = new WebAssembly.Instance(engineModule as WebAssembly.Module)
 const ex = instance.exports as unknown as EngineExports
 
@@ -139,6 +166,13 @@ export default {
     const headers = new Headers(request.headers)
     headers.delete("host")
     headers.delete("content-length")
+    // Forward ONLY what the upstream needs. The client's identity must not
+    // leak upstream, and the Cloudflare-internal headers describe *our*
+    // ingress hop, which is meaningless (and misleading) to the upstream.
+    // Note the TCP source is always this Worker's egress IP — no header can
+    // change that, so stripping them hides the client without pretending to
+    // be someone else.
+    for (const h of FORWARD_DROP) headers.delete(h)
 
     let body: ReadableStream<Uint8Array> | undefined
     if (request.body && (request.method === "POST" || request.method === "PUT" || request.method === "PATCH")) {

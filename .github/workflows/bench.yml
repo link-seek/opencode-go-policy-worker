@@ -10,11 +10,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - name: build wasm engine
         run: cargo build --release --target wasm32-unknown-unknown --manifest-path engine/Cargo.toml
+      - name: build baseline engine (origin/main)
+        run: |
+          set -euo pipefail
+          BASE_REF="${{ github.event.pull_request.base.ref || 'main' }}"
+          mkdir -p /tmp/base
+          git archive "origin/$BASE_REF" | tar -x -C /tmp/base
+          cargo build --release --target wasm32-unknown-unknown --manifest-path /tmp/base/engine/Cargo.toml
+          cp /tmp/base/engine/target/wasm32-unknown-unknown/release/policy_engine.wasm /tmp/base-engine.wasm
+          ls -l /tmp/base-engine.wasm
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -22,12 +33,21 @@ jobs:
         run: |
           node benchmark/gen-rules-txt.mjs
           node benchmark/gen-payload.mjs
+          node benchmark/gen-payload.mjs --clean
+      - name: anchor soundness gate
+        run: node benchmark/check-anchors.mjs
       - name: run benchmark
         run: node benchmark/bench.mjs | tee benchmark-results-node.md
+      - name: A/B baseline vs candidate
+        run: node benchmark/ab.mjs /tmp/base-engine.wasm engine/target/wasm32-unknown-unknown/release/policy_engine.wasm | tee -a benchmark-results-node.md
       - uses: actions/upload-artifact@v4
         with:
           name: benchmark-results-node
           path: benchmark-results-node.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: policy-engine-wasm
+          path: engine/target/wasm32-unknown-unknown/release/policy_engine.wasm
 
   bench-workers:
     name: benchmark (real Workers edge CPU)
@@ -52,6 +72,7 @@ jobs:
         run: |
           node benchmark/gen-rules-txt.mjs
           node benchmark/gen-payload.mjs
+          node benchmark/gen-payload.mjs --clean
       - name: deploy throwaway worker
         if: env.CF_TOKEN != ''
         env:
