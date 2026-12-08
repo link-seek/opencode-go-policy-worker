@@ -89,15 +89,29 @@ pub unsafe extern "C" fn engine_reset() {
 /// Returns ciphertext bytes (same length as input).
 fn fpe_encrypt(plain: &[u8]) -> Vec<u8> {
     let key = KEY.with(|k| k.borrow().clone());
+    // Alphabet: printable ASCII (0x20..=0x7E) minus '|' (0x7C) = 94 symbols.
+    // '|' is reserved as the marker delimiter, so it never appears in
+    // ciphertext and the restore regex \|[^|]+\| is unambiguous.
     let mut out = Vec::with_capacity(plain.len());
     for (i, &b) in plain.iter().enumerate() {
-        if b >= 0x20 && b <= 0x7E {
+        if b >= 0x20 && b <= 0x7E && b != b'|' {
             let k = key[i % key.len()];
-            let idx = (b - 0x20) as usize;
-            let shift = (k as usize) % 95;
-            out.push(((idx + shift) % 95) as u8 + 0x20);
+            let idx = (b - 0x20) as usize - if b > b'|' { 1 } else { 0 };
+            // map to 0..94
+            let pos = if b < b'|' { (b - 0x20) as usize } else { (b - 0x20) as usize - 1 };
+            let shift = (k as usize) % 94;
+            let cpos = (pos + shift) % 94;
+            let c = if cpos < (b'|' as usize - 0x20) {
+                (cpos as u8) + 0x20
+            } else {
+                (cpos as u8) + 0x21 // skip '|'
+            };
+            out.push(c);
+        } else if b == b'|' {
+            // '|' in input: pass through (shouldn't happen for secrets)
+            out.push(b);
         } else {
-            out.push(b); // pass through non-printable (shouldn't happen for secrets)
+            out.push(b);
         }
     }
     out
@@ -107,11 +121,17 @@ fn fpe_decrypt(cipher: &[u8]) -> Vec<u8> {
     let key = KEY.with(|k| k.borrow().clone());
     let mut out = Vec::with_capacity(cipher.len());
     for (i, &b) in cipher.iter().enumerate() {
-        if b >= 0x20 && b <= 0x7E {
+        if b >= 0x20 && b <= 0x7E && b != b'|' {
             let k = key[i % key.len()];
-            let idx = (b - 0x20) as usize;
-            let shift = (k as usize) % 95;
-            out.push(((idx + 95 - shift) % 95) as u8 + 0x20);
+            let pos = if b < b'|' { (b - 0x20) as usize } else { (b - 0x20) as usize - 1 };
+            let shift = (k as usize) % 94;
+            let ppos = (pos + 94 - shift) % 94;
+            let p = if ppos < (b'|' as usize - 0x20) {
+                (ppos as u8) + 0x20
+            } else {
+                (ppos as u8) + 0x21
+            };
+            out.push(p);
         } else {
             out.push(b);
         }
@@ -120,11 +140,9 @@ fn fpe_decrypt(cipher: &[u8]) -> Vec<u8> {
 }
 
 fn push_token(out: &mut Vec<u8>, cipher: &[u8]) {
-    out.push(0xC2);
-    out.push(0xA7); // §
+    out.push(b'|');
     out.extend_from_slice(cipher);
-    out.push(0xC2);
-    out.push(0xA7); // §
+    out.push(b'|');
 }
 
 /// Redact a complete buffer. Returns output length, or -1 (no engine), -2 (out too small).
@@ -207,11 +225,11 @@ pub unsafe extern "C" fn redact_chunk(
 #[no_mangle]
 pub unsafe extern "C" fn decrypt_token(token_ptr: *const u8, token_len: usize, out_ptr: *mut u8, out_cap: usize) -> i32 {
     let data = std::slice::from_raw_parts(token_ptr, token_len);
-    // strip § delimiters (0xC2 0xA7)
-    if data.len() < 4 || data[0] != 0xC2 || data[1] != 0xA7 || data[data.len() - 2] != 0xC2 || data[data.len() - 1] != 0xA7 {
+    // strip | delimiters
+    if data.len() < 2 || data[0] != b'|' || data[data.len() - 1] != b'|' {
         return -1;
     }
-    let cipher = &data[2..data.len() - 2];
+    let cipher = &data[1..data.len() - 1];
     let plain = fpe_decrypt(cipher);
     if plain.len() > out_cap {
         return -2;
