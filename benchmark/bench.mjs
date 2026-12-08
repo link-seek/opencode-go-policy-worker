@@ -102,14 +102,19 @@ const jsCombined = supportsModifiers
   ? new RegExp(`(?:${rules.map((r) => `(${toJs(r.pattern)})`).join("|")})`, "g")
   : null
 
+let _jsCounter = 0
 function js15pass(str) {
+  _jsCounter = 0
   let out = str
-  for (const re of jsRegexes) out = out.replace(re, MASK)
+  for (const re of jsRegexes) {
+    out = out.replace(re, () => `\x00M${_jsCounter++}\x00`)
+  }
   return out
 }
 function jsCombinedPass(str) {
   if (!jsCombined) return null
-  return str.replace(jsCombined, MASK)
+  _jsCounter = 0
+  return str.replace(jsCombined, () => `\x00M${_jsCounter++}\x00`)
 }
 
 // ---------- measurement ----------
