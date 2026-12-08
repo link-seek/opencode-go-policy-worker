@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs"
 
 const [, , basePath, candPath] = process.argv
-const rulesTxt = readFileSync(new URL("./benchmark/rules.txt", import.meta.url), "utf8")
+const rulesTxt = readFileSync(new URL("./rules.txt", import.meta.url), "utf8")
 
 const load = async (p) => (await WebAssembly.instantiate(readFileSync(p), {})).instance.exports
 const setup = async (p) => {
@@ -56,7 +56,7 @@ const cand = await setup(candPath)
 console.log(`| payload | baseline ms | candidate ms | speedup | identical output |`)
 console.log(`|---|---|---|---|---|`)
 for (const [label, file] of Object.entries(files)) {
-  const body = readFileSync(new URL(`./benchmark/payloads/${file}`, import.meta.url))
+  const body = readFileSync(new URL(`./payloads/${file}`, import.meta.url))
   const bOut = run(base, body)
   const cOut = run(cand, body)
   const same = bOut && cOut && bOut.equals(cOut)

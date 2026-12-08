@@ -191,3 +191,25 @@ for (const [name, size] of targets) {
   console.log(`chat-${name}${suffix}.json: ${(body.length / 1024 / 1024).toFixed(2)} MB`)
 }
 console.log(`secret generator kinds: ${SECRET_GENERATORS.length}`)
+
+// Zero-trigger control payload: plain prose with no secret-shaped tokens at
+// all (no "bearer"/"secret"/"token"/"sk-"/"AK"/ "@"-addresses). This is the
+// best case for the stage-0 sentry: the regex should never run at all.
+const LOREM = (
+  "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod " +
+  "tempor incididunt ut labore et dolore magna aliqua enim ad minim veniam " +
+  "quis nostrud exercitation ullamco laboris nisi aliquip ex ea commodo consequat"
+).split(" ")
+{
+  let prose = ""
+  let i = 0
+  while (Buffer.byteLength(prose) < 1 * 1024 * 1024) {
+    prose += LOREM[i % LOREM.length] + " "
+    i++
+    if (i % 12 === 0) prose += "\n"
+  }
+  const body = JSON.stringify({ model: "opencode/go-1m", messages: [{ role: "user", content: prose }], stream: true })
+  const path = new URL("./payloads/chat-1MB-lorem.json", import.meta.url)
+  writeFileSync(path, body)
+  console.log(`chat-1MB-lorem.json: ${(body.length / 1024 / 1024).toFixed(2)} MB (zero-trigger control)`)
+}

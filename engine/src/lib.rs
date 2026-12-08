@@ -89,6 +89,33 @@ fn starts_fold(buf: &[u8], i: usize, lit: &[u8]) -> bool {
     }
 }
 
+/// Second-byte gate: cheap rejection before the string comparisons.
+///
+/// Natural text is full of `a`, `s`, `t`, `p`, `m`, `r` (they start the
+/// case-insensitive rules), so a first-byte-only gate calls `deep_verify`
+/// for most 16-byte blocks and saves nothing. Every trigger prefix also
+/// constrains the SECOND byte, and those pairs are rare in prose, so this
+/// gate rejects almost all text with a couple of byte compares.
+/// Folded to lowercase: {"AK"→k, "aws"→w, "api"→p, "AIza"→i, "amqp"→m, ...}
+#[inline(always)]
+fn gate(b1: u8, b2: u8) -> bool {
+    let y = b2 | 32;
+    match b1 | 32 {
+        b'a' => matches!(y, b'k' | b'w' | b'p' | b'i' | b'm'),
+        b's' => matches!(y, b'k' | b'e'),
+        b'g' => y == b'h',
+        b'e' => y == b'y',
+        b'b' => y == b'e',
+        b'x' => y == b'o',
+        b'p' => matches!(y, b'o' | b'a'),
+        b't' => y == b'o',
+        b'm' => matches!(y, b'y' | b'o'),
+        b'r' => y == b'e',
+        b'-' => b2 == b'-',
+        _ => false,
+    }
+}
+
 #[inline(always)]
 fn verify_at(buf: &[u8], i: usize) -> bool {
     match buf[i] {
@@ -137,15 +164,16 @@ fn has_candidate(buf: &[u8]) -> bool {
         if acc != 0 {
             // Rare: verify each interesting byte in this block.
             for k in 0..16 {
-                if interesting(buf[i + k]) && verify_at(buf, i + k) {
+                let j = i + k;
+                if interesting(buf[j]) && j + 1 < n && gate(buf[j], buf[j + 1]) && verify_at(buf, j) {
                     return true;
                 }
             }
         }
         i += 16;
     }
-    while i < n {
-        if interesting(buf[i]) && verify_at(buf, i) {
+    while i + 1 < n {
+        if interesting(buf[i]) && gate(buf[i], buf[i + 1]) && verify_at(buf, i) {
             return true;
         }
         i += 1;
