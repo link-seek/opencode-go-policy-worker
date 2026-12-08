@@ -40,6 +40,7 @@ const windowSize = (() => {
 })()
 
 function redactAll(bytes) {
+  ex.engine_reset()
   const inPtr = intoWasm(bytes)
   const cap = bytes.length + 65536
   const outPtr = ex.walloc(cap)
@@ -132,8 +133,21 @@ function measure(fn, { warmup = 2, runs = 5 }) {
 }
 
 const countMasks = (buf) => {
-  const s = Buffer.isBuffer(buf) ? buf.toString("latin1") : buf
-  return s.split(MASK).length - 1
+  const s = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
+  // sentinel form: \x00M<n>\x00  (reversible token placeholder)
+  let count = 0
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === 0) {
+      // find closing NUL
+      let j = i + 1
+      if (j < s.length && s[j] === 0x4d) { // 'M'
+        j++
+        while (j < s.length && s[j] >= 0x30 && s[j] <= 0x39) j++
+        if (j < s.length && s[j] === 0) count++
+      }
+    }
+  }
+  return count
 }
 
 // ---------- run ----------
