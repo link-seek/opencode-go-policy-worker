@@ -119,11 +119,14 @@ fn next_match_id() -> usize {
 }
 
 fn push_sentinel(out: &mut Vec<u8>, id: usize) {
-    out.push(SENTINEL_PREFIX);
-    for b in format!("M{id}").bytes() {
+    // Emit the reversible token directly as UTF-8 text: §M<id>§
+    // (U+00A7 = 0xC2 0xA7). The upstream sees this placeholder, never the
+    // real secret; the gateway restores it on the response path.
+    out.extend_from_slice("§M".as_bytes());
+    for b in id.to_string().bytes() {
         out.push(b);
     }
-    out.push(SENTINEL_PREFIX);
+    out.extend_from_slice("§".as_bytes());
 }
 
 /// Redact a complete buffer. Returns output length, or -1 (no engine), -2 (out too small).
