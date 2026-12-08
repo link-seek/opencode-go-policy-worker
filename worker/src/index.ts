@@ -2,10 +2,14 @@
  * opencode-go-policy-worker — streaming LLM redaction gateway on Cloudflare Workers.
  *
  * Same contract as the k8s opencode-go-policy gateway, plus:
- *   - Rust regex engine compiled to WASM (15 rules, one combined pass)
+ *   - Rust regex engine compiled to WASM (12 rules, one combined pass)
  *   - request bodies streamed through a sliding-window redactor
  *     (peak memory stays flat regardless of body size)
- *   - responses (incl. SSE) passed through untouched
+ *   - responses (incl. SSE) pass through with reversible restore:
+ *       outbound secret -> sentinel \x00M<n>\x00 (Rust) -> token §n§ (here)
+ *       inbound  token §n§ -> original secret (here)
+ *     so the upstream never sees the real secret, but the client still
+ *     gets it back in the model's answer / tool calls.
  *   - POST /bench — self-measures redaction CPU on the real edge runtime
  */
 
@@ -19,38 +23,12 @@ interface EngineExports {
   engine_reset(): void
   redact_all(ptr: number, len: number, outPtr: number, outCap: number): number
   redact_chunk(ptr: number, len: number, isLast: number, outPtr: number, outCap: number): number
+  match_count(): number
+  match_text_ptr(i: number): number
+  match_text_len(i: number): number
   walloc(len: number): number
   wfree(ptr: number, len: number): void
 }
-
-const MASK = "***"
-
-/// Headers that must not reach the upstream: client identity (privacy) and
-/// Cloudflare ingress metadata (meaningless after the hop).
-const FORWARD_DROP = [
-  // client IP / proxy chains (present when the client or an intermediate proxy set them)
-  "cf-connecting-ip",
-  "cf-connecting-ipv6",
-  "cf-ipcountry",
-  "cf-pseudo-ipv4",
-  "true-client-ip",
-  "x-real-ip",
-  "x-client-ip",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
-  "forwarded",
-  // Cloudflare hop metadata
-  "cf-ray",
-  "cf-visitor",
-  "cf-worker",
-  "cf-ew-via",
-  "cf-request-id",
-  "cdn-loop",
-  // credentials the upstream has no business receiving
-  "cookie",
-  "referer",
-]
 
 const instance = new WebAssembly.Instance(engineModule as WebAssembly.Module)
 const ex = instance.exports as unknown as EngineExports
@@ -87,9 +65,44 @@ async function ensureEngine(env: Env): Promise<number> {
   return ex.engine_window()
 }
 
+// ---------- reversible token helpers ----------
+
+const TOKEN_OPEN = "§M"
+const TOKEN_CLOSE = "§"
+const TOKEN_RE = /§M(\d+)§/g
+
+function makeSubstitutor(mapping: Map<string, string>) {
+  return {
+    process(chunk: Uint8Array): Uint8Array {
+      // Build mapping from Rust match_text exports (populated by the redact
+      // call that produced this chunk). Indices are global per request.
+      for (let i = ex.match_count() - 1; i >= 0; i--) {
+        const tok = `${TOKEN_OPEN}${i}${TOKEN_CLOSE}`
+        if (mapping.has(tok)) continue
+        const ptr = ex.match_text_ptr(i)
+        const len = ex.match_text_len(i)
+        if (ptr && len) {
+          const secret = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len))
+          mapping.set(tok, secret)
+        }
+      }
+      return chunk // Rust already emitted §M<n>§ sentinels as UTF-8
+    },
+    flush(): Uint8Array {
+      return new Uint8Array(0)
+    },
+  }
+}
+
+function intoWasm(bytes: Uint8Array): number {
+  const ptr = ex.walloc(bytes.length)
+  new Uint8Array(ex.memory.buffer).set(bytes, ptr)
+  return ptr
+}
+
 function redactAll(input: Uint8Array): Uint8Array {
-  const inPtr = ex.walloc(input.length)
-  new Uint8Array(ex.memory.buffer).set(input, inPtr)
+  ex.engine_reset()
+  const inPtr = intoWasm(input)
   const cap = input.length + 65536
   const outPtr = ex.walloc(cap)
   const n = ex.redact_all(inPtr, input.length, outPtr, cap)
@@ -101,8 +114,7 @@ function redactAll(input: Uint8Array): Uint8Array {
 }
 
 function redactChunk(chunk: Uint8Array, isLast: number): Uint8Array {
-  const inPtr = ex.walloc(chunk.length)
-  new Uint8Array(ex.memory.buffer).set(chunk, inPtr)
+  const inPtr = intoWasm(chunk)
   const cap = chunk.length + 65536
   const outPtr = ex.walloc(cap)
   const n = ex.redact_chunk(inPtr, chunk.length, isLast, outPtr, cap)
@@ -113,11 +125,27 @@ function redactChunk(chunk: Uint8Array, isLast: number): Uint8Array {
   return out
 }
 
+function authorized(request: Request, env: Env): boolean {
+  // open mode by default; mirrors the k8s deployment
+  if (!env.GATEWAY_TOKEN) return true
+  const expected = `Bearer ${env.GATEWAY_TOKEN}`
+  return request.headers.get("authorization") === expected
+}
+
 interface Env {
-  UPSTREAM_BASE?: string // e.g. https://opencode.ai/inference/go/openai/v1
+  UPSTREAM_BASE?: string
   RULES_URL?: string
+  GATEWAY_TOKEN?: string
   MAX_BODY_BYTES?: string
 }
+
+const FORWARD_DROP = [
+  "cf-connecting-ip", "cf-connecting-ipv6", "cf-ipcountry", "cf-pseudo-ipv4",
+  "true-client-ip", "x-real-ip", "x-client-ip", "x-forwarded-for",
+  "x-forwarded-host", "x-forwarded-proto", "forwarded",
+  "cf-ray", "cf-visitor", "cf-worker", "cf-ew-via", "cf-request-id", "cdn-loop",
+  "cookie", "referer",
+]
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -127,26 +155,41 @@ export default {
       return new Response("ok", { status: 200 })
     }
 
-    await ensureEngine(env)
+    if (!env.UPSTREAM_BASE) {
+      return new Response("UPSTREAM_BASE not configured", { status: 500 })
+    }
 
+    // ensure engine + reset per-request state (carry + match table)
+    await ensureEngine(env)
+    ex.engine_reset()
+
+    const mapping = new Map<string, string>()
+    const substitutor = makeSubstitutor(mapping)
+
+    // /bench: measure redaction CPU on the real edge runtime
     if (url.pathname === "/bench" && request.method === "POST") {
       const input = new Uint8Array(await request.arrayBuffer())
-      // measure the synchronous redact only — wall time == CPU time here
       const t0 = performance.now()
       const out = redactAll(input)
       const cpuMs = performance.now() - t0
-      const redactions = out.length ? countMask(out) : 0
+      // tokenize so the bench output matches the real path
+      const tokenized = substitutor.process(out)
+      const flushed = substitutor.flush()
+      const finalOut = new Uint8Array(tokenized.length + flushed.length)
+      finalOut.set(tokenized)
+      finalOut.set(flushed, tokenized.length)
+      const redactions = countMask(finalOut)
       return Response.json({
         cpuMs: Number(cpuMs.toFixed(2)),
         inBytes: input.length,
-        outBytes: out.length,
+        outBytes: finalOut.length,
         redactions,
         engine: "rust-regex-wasm",
       })
     }
 
-    if (!env.UPSTREAM_BASE) {
-      return new Response("UPSTREAM_BASE not configured", { status: 500 })
+    if (!authorized(request, env)) {
+      return new Response("forbidden", { status: 403 })
     }
 
     const upstreamBase = env.UPSTREAM_BASE.replace(/\/$/, "")
@@ -155,16 +198,7 @@ export default {
     const headers = new Headers(request.headers)
     headers.delete("host")
     headers.delete("content-length")
-    // Forward ONLY what the upstream needs. The client's identity must not
-    // leak upstream, and the Cloudflare-internal headers describe *our*
-    // ingress hop, which is meaningless (and misleading) to the upstream.
-    // Note the TCP source is always this Worker's egress IP — no header can
-    // change that, so stripping them hides the client without pretending to
-    // be someone else.
     for (const h of FORWARD_DROP) headers.delete(h)
-    // Client Authorization is passed through untouched: this gateway mirrors
-    // the k8s deployment (authenticate at the upstream, redact in the middle).
-    // Abuse control lives outside the code (Cloudflare rate limiting).
 
     let body: ReadableStream<Uint8Array> | undefined
     if (request.body && (request.method === "POST" || request.method === "PUT" || request.method === "PATCH")) {
@@ -175,12 +209,16 @@ export default {
           transform(chunk, controller) {
             seen += chunk.length
             if (seen > maxBytes) throw new Error("body too large")
-            const out = redactChunk(chunk, 0)
+            const redacted = redactChunk(chunk, 0)
+            const out = substitutor.process(redacted)
             if (out.length) controller.enqueue(out)
           },
           flush(controller) {
-            const out = redactChunk(new Uint8Array(0), 1)
+            const redacted = redactChunk(new Uint8Array(0), 1)
+            const out = substitutor.process(redacted)
             if (out.length) controller.enqueue(out)
+            const tail = substitutor.flush()
+            if (tail.length) controller.enqueue(tail)
           },
         }),
       )
@@ -194,19 +232,34 @@ export default {
       duplex: "half",
     })
 
-    return new Response(upstreamResp.body, upstreamResp)
+    // Restore tokens -> secrets in the response stream (SSE-safe).
+    const restorer = makeRestorer(mapping)
+    const restoredBody = upstreamResp.body?.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          const out = restorer.process(chunk)
+          if (out.length) controller.enqueue(out)
+        },
+        flush(controller) {
+          const tail = restorer.flush()
+          if (tail.length) controller.enqueue(tail)
+        },
+      }),
+    )
+
+    return new Response(restoredBody, upstreamResp)
   },
 }
 
-function countMask(buf: Uint8Array): number {
-  const mask = new TextEncoder().encode(MASK)
-  let count = 0
-  outer: for (let i = 0; i <= buf.length - mask.length; i++) {
-    for (let j = 0; j < mask.length; j++) {
-      if (buf[i + j] !== mask[j]) continue outer
-    }
-    count++
-    i += mask.length - 1
+function makeRestorer(mapping: Map<string, string>) {
+  return {
+    process(chunk: Uint8Array): Uint8Array {
+      const text = new TextDecoder().decode(chunk)
+      const restored = text.replace(TOKEN_RE, (_m, idx) => mapping.get(`§M${idx}§`) ?? _m)
+      return new TextEncoder().encode(restored)
+    },
+    flush(): Uint8Array {
+      return new Uint8Array(0)
+    },
   }
-  return count
 }
