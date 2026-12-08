@@ -10,11 +10,19 @@
 //! that can no longer start a new match, holding back the last
 //! `window - 1` bytes until the final chunk (`is_last = 1`).
 //! Output across all chunks equals `redact_all` on the concatenation.
+//!
+//! Reversible mode: every match is replaced by a sentinel
+//! `\x00M<n>\x00` (n = global match index for this request) instead of the
+//! fixed `***` mask. The caller reads the matched substrings back through
+//! `match_count` / `match_text_ptr` / `match_text_len` and substitutes its
+//! own reversible token (e.g. `§n§`), storing the secret<->token mapping.
+//! `***` is kept as the mask only for callers that do not use the mapping.
 
 use regex::bytes::Regex;
 use std::cell::RefCell;
 
 const MASK: &[u8] = b"***";
+const SENTINEL_PREFIX: u8 = 0x00;
 
 struct Engine {
     re: Regex,
@@ -24,6 +32,9 @@ struct Engine {
 thread_local! {
     static ENGINE: RefCell<Option<Engine>> = RefCell::new(None);
     static CARRY: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+    // Reversible-mode state, cleared by engine_reset / engine_init.
+    static MATCH_TEXTS: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
+    static MATCH_COUNTER: RefCell<usize> = RefCell::new(0);
 }
 
 /// Initialize with rules (lines of `maxLen<TAB>pattern`, UTF-8).
@@ -52,6 +63,8 @@ pub unsafe extern "C" fn engine_init(rules_ptr: *const u8, rules_len: usize) -> 
     match Regex::new(&combined) {
         Ok(re) => {
             ENGINE.with(|e| *e.borrow_mut() = Some(Engine { re, window }));
+            MATCH_TEXTS.with(|t| t.borrow_mut().clear());
+            MATCH_COUNTER.with(|c| *c.borrow_mut() = 0);
             window as u32
         }
         Err(_) => 0,
@@ -68,6 +81,49 @@ pub unsafe extern "C" fn engine_window() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn engine_reset() {
     CARRY.with(|c| c.borrow_mut().clear());
+    MATCH_TEXTS.with(|t| t.borrow_mut().clear());
+    MATCH_COUNTER.with(|c| *c.borrow_mut() = 0);
+}
+
+/// Number of matches recorded for the current request.
+#[no_mangle]
+pub unsafe extern "C" fn match_count() -> u32 {
+    MATCH_TEXTS.with(|t| t.borrow().len() as u32)
+}
+
+/// Pointer to the i-th matched substring (valid until next redact call).
+#[no_mangle]
+pub unsafe extern "C" fn match_text_ptr(i: u32) -> *const u8 {
+    MATCH_TEXTS.with(|t| {
+        let t = t.borrow();
+        t.get(i as usize).map(|v| v.as_ptr()).unwrap_or(std::ptr::null())
+    })
+}
+
+/// Length of the i-th matched substring.
+#[no_mangle]
+pub unsafe extern "C" fn match_text_len(i: u32) -> u32 {
+    MATCH_TEXTS.with(|t| {
+        let t = t.borrow();
+        t.get(i as usize).map(|v| v.len() as u32).unwrap_or(0)
+    })
+}
+
+fn next_match_id() -> usize {
+    MATCH_COUNTER.with(|c| {
+        let mut c = c.borrow_mut();
+        let id = *c;
+        *c += 1;
+        id
+    })
+}
+
+fn push_sentinel(out: &mut Vec<u8>, id: usize) {
+    out.push(SENTINEL_PREFIX);
+    for b in format!("M{id}").bytes() {
+        out.push(b);
+    }
+    out.push(SENTINEL_PREFIX);
 }
 
 /// Redact a complete buffer. Returns output length, or -1 (no engine), -2 (out too small).
@@ -81,7 +137,9 @@ pub unsafe extern "C" fn redact_all(ptr: *const u8, len: usize, out_ptr: *mut u8
         let mut last = 0;
         for m in engine.re.find_iter(input) {
             out.extend_from_slice(&input[last..m.start()]);
-            out.extend_from_slice(MASK);
+            let id = next_match_id();
+            MATCH_TEXTS.with(|t| t.borrow_mut().push(input[m.start()..m.end()].to_vec()));
+            push_sentinel(&mut out, id);
             last = m.end();
         }
         out.extend_from_slice(&input[last..]);
@@ -113,10 +171,6 @@ pub unsafe extern "C" fn redact_chunk(
             let mut carry = c.borrow_mut();
             carry.extend_from_slice(input);
             let total = carry.len();
-            // Bytes up to total - window cannot start a NEW match that
-            // extends beyond the buffer — but a match that STARTS inside
-            // and EXTENDS past it must not be emitted half-redacted, so we
-            // cut at the start of the first such match instead.
             let safe_end = if is_last != 0 { total } else { total.saturating_sub(engine.window) };
             let mut cut = safe_end;
             let mut out: Vec<u8> = Vec::with_capacity(cut);
@@ -130,7 +184,9 @@ pub unsafe extern "C" fn redact_chunk(
                     break;
                 }
                 out.extend_from_slice(&carry[last..m.start()]);
-                out.extend_from_slice(MASK);
+                let id = next_match_id();
+                MATCH_TEXTS.with(|t| t.borrow_mut().push(carry[m.start()..m.end()].to_vec()));
+                push_sentinel(&mut out, id);
                 last = m.end();
             }
             out.extend_from_slice(&carry[last..cut]);
