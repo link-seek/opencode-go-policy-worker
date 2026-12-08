@@ -229,21 +229,18 @@ export default {
     let body: ReadableStream<Uint8Array> | undefined
     if (request.body && (request.method === "POST" || request.method === "PUT" || request.method === "PATCH")) {
       const maxBytes = Number(env.MAX_BODY_BYTES ?? 20971520)
-      let seen = 0
-      body = request.body.pipeThrough(
-        new TransformStream<Uint8Array, Uint8Array>({
-          transform(chunk, controller) {
-            seen += chunk.length
-            if (seen > maxBytes) throw new Error("body too large")
-            const redacted = redactChunk(chunk, 0)
-            if (redacted.length) controller.enqueue(redacted)
-          },
-          flush(controller) {
-            const redacted = redactChunk(new Uint8Array(0), 1)
-            if (redacted.length) controller.enqueue(redacted)
-          },
-        }),
-      )
+      const buf = new Uint8Array(await request.arrayBuffer())
+      if (buf.length > maxBytes) {
+        return new Response("body too large", { status: 413 })
+      }
+      ex.engine_reset()
+      const redacted = redactAll(buf)
+      body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(redacted)
+          controller.close()
+        },
+      })
     }
 
     const upstreamResp = await fetch(upstream, {
