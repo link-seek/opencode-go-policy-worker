@@ -140,7 +140,7 @@ function measure(fn, { warmup = 2, runs = 5 }) {
 const countMasks = (buf) => {
   const s = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
   const text = new TextDecoder().decode(s)
-  const re = new RegExp("§[^§]+§", "g")
+  const re = new RegExp("\\|[^|]+\\|", "g")
   let count = 0
   while (re.exec(text)) count++
   return count
