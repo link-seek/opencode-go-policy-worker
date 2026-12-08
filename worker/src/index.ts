@@ -114,7 +114,7 @@ function decryptTokenBytes(tok: Uint8Array): string | null {
 // Restore §cipher§ -> secret in a byte stream. Carry for split tokens.
 function makeRestorer() {
   // token form: §<cipher>§  (cipher = printable ASCII, no § inside)
-  const re = /§([^§]+)§/g
+  const re = /\|[^|]+\|/g
   let carry = new Uint8Array(0)
   return {
     process(chunk: Uint8Array): Uint8Array {
@@ -274,7 +274,7 @@ export default {
 
 function countMask(buf: Uint8Array): number {
   const text = new TextDecoder().decode(buf)
-  const re = /§[^§]+§/g
+  const re = /\|[^|]+\|/g
   let n = 0
   while (re.exec(text)) n++
   return n
