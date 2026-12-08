@@ -87,31 +87,27 @@ pub unsafe extern "C" fn engine_reset() {
 
 /// Format-preserving cipher over printable ASCII (95 symbols).
 /// Returns ciphertext bytes (same length as input).
+/// Cipher alphabet: printable ASCII minus '|' (marker delimiter) and the two
+/// JSON-special chars '"' and '\\'. Secrets never contain these, and the
+/// cipher output is JSON-safe without escaping.
+const ALPHA: &[u8] = b" !#\$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{}~";
+
+fn alpha_index(b: u8) -> Option<usize> {
+    ALPHA.iter().position(|&c| c == b)
+}
+
 fn fpe_encrypt(plain: &[u8]) -> Vec<u8> {
     let key = KEY.with(|k| k.borrow().clone());
-    // Alphabet: printable ASCII (0x20..=0x7E) minus '|' (0x7C) = 94 symbols.
-    // '|' is reserved as the marker delimiter, so it never appears in
-    // ciphertext and the restore regex \|[^|]+\| is unambiguous.
+    let n = ALPHA.len();
     let mut out = Vec::with_capacity(plain.len());
     for (i, &b) in plain.iter().enumerate() {
-        if b >= 0x20 && b <= 0x7E && b != b'|' {
-            let k = key[i % key.len()];
-            let idx = (b - 0x20) as usize - if b > b'|' { 1 } else { 0 };
-            // map to 0..94
-            let pos = if b < b'|' { (b - 0x20) as usize } else { (b - 0x20) as usize - 1 };
-            let shift = (k as usize) % 94;
-            let cpos = (pos + shift) % 94;
-            let c = if cpos < (b'|' as usize - 0x20) {
-                (cpos as u8) + 0x20
-            } else {
-                (cpos as u8) + 0x21 // skip '|'
-            };
-            out.push(c);
-        } else if b == b'|' {
-            // '|' in input: pass through (shouldn't happen for secrets)
-            out.push(b);
-        } else {
-            out.push(b);
+        match alpha_index(b) {
+            Some(idx) => {
+                let k = key[i % key.len()];
+                let shift = (k as usize) % n;
+                out.push(ALPHA[(idx + shift) % n]);
+            }
+            None => out.push(b),
         }
     }
     out
@@ -119,21 +115,16 @@ fn fpe_encrypt(plain: &[u8]) -> Vec<u8> {
 
 fn fpe_decrypt(cipher: &[u8]) -> Vec<u8> {
     let key = KEY.with(|k| k.borrow().clone());
+    let n = ALPHA.len();
     let mut out = Vec::with_capacity(cipher.len());
     for (i, &b) in cipher.iter().enumerate() {
-        if b >= 0x20 && b <= 0x7E && b != b'|' {
-            let k = key[i % key.len()];
-            let pos = if b < b'|' { (b - 0x20) as usize } else { (b - 0x20) as usize - 1 };
-            let shift = (k as usize) % 94;
-            let ppos = (pos + 94 - shift) % 94;
-            let p = if ppos < (b'|' as usize - 0x20) {
-                (ppos as u8) + 0x20
-            } else {
-                (ppos as u8) + 0x21
-            };
-            out.push(p);
-        } else {
-            out.push(b);
+        match alpha_index(b) {
+            Some(idx) => {
+                let k = key[i % key.len()];
+                let shift = (k as usize) % n;
+                out.push(ALPHA[(idx + n - shift) % n]);
+            }
+            None => out.push(b),
         }
     }
     out
