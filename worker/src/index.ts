@@ -179,6 +179,8 @@ const FORWARD_DROP = [
   "x-forwarded-host", "x-forwarded-proto", "forwarded",
   "cf-ray", "cf-visitor", "cf-worker", "cf-ew-via", "cf-request-id", "cdn-loop",
   "cookie", "referer",
+  // Prevent gzip/br responses: we scan/restore the body as text.
+  "accept-encoding",
 ]
 
 export default {
