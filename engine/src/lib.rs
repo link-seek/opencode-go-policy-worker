@@ -55,10 +55,23 @@ const MASK: &[u8] = b"***";
 /// 16 bytes at a time without branching.
 const fn anchor_table() -> [u8; 256] {
     let mut t = [0u8; 256];
-    for b in [b'K', b'I', b'J', b'B', b'X', b'Z', b'C', b'W'] {
-        t[b as usize] = 1;
-        t[(b | 32) as usize] = 1;
-    }
+    // Written out because `for` over an array is not allowed in const fn.
+    t[b'K' as usize] = 1;
+    t[b'k' as usize] = 1;
+    t[b'I' as usize] = 1;
+    t[b'i' as usize] = 1;
+    t[b'J' as usize] = 1;
+    t[b'j' as usize] = 1;
+    t[b'B' as usize] = 1;
+    t[b'b' as usize] = 1;
+    t[b'X' as usize] = 1;
+    t[b'x' as usize] = 1;
+    t[b'Z' as usize] = 1;
+    t[b'z' as usize] = 1;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'W' as usize] = 1;
+    t[b'w' as usize] = 1;
     t[b'_' as usize] = 1;
     t[b':' as usize] = 1;
     t
