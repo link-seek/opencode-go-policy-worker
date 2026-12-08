@@ -113,16 +113,9 @@ function redactChunk(chunk: Uint8Array, isLast: number): Uint8Array {
   return out
 }
 
-function authorized(request: Request, env: Env): boolean {
-  if (!env.GATEWAY_TOKEN) return true // open mode, mirrors the k8s deployment
-  const expected = `Bearer ${env.GATEWAY_TOKEN}`
-  return request.headers.get("authorization") === expected
-}
-
 interface Env {
-  UPSTREAM_BASE?: string // e.g. https://opencode.ai/zen/go/v1
+  UPSTREAM_BASE?: string // e.g. https://opencode.ai/inference/go/openai/v1
   RULES_URL?: string
-  GATEWAY_TOKEN?: string
   MAX_BODY_BYTES?: string
 }
 
@@ -132,10 +125,6 @@ export default {
 
     if (url.pathname === "/health/liveliness") {
       return new Response("ok", { status: 200 })
-    }
-
-    if (!authorized(request, env)) {
-      return new Response("forbidden", { status: 403 })
     }
 
     await ensureEngine(env)
@@ -173,6 +162,9 @@ export default {
     // change that, so stripping them hides the client without pretending to
     // be someone else.
     for (const h of FORWARD_DROP) headers.delete(h)
+    // Client Authorization is passed through untouched: this gateway mirrors
+    // the k8s deployment (authenticate at the upstream, redact in the middle).
+    // Abuse control lives outside the code (Cloudflare rate limiting).
 
     let body: ReadableStream<Uint8Array> | undefined
     if (request.body && (request.method === "POST" || request.method === "PUT" || request.method === "PATCH")) {
