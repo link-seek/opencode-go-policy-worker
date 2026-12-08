@@ -137,9 +137,12 @@ const countMasks = (buf) => {
 }
 
 // ---------- run ----------
-const sizes = ["1MB", "4MB", "5MB"]
+// Each size runs twice: secret-bearing (correctness gate + worst case) and
+// secret-free `-clean` (prefilter fast path: expect 0 redactions and
+// output identical to input).
+const cases = ["1MB", "1MB-clean", "4MB", "4MB-clean", "5MB", "5MB-clean"]
 const payloads = Object.fromEntries(
-  sizes.map((s) => [s, readFileSync(new URL(`./payloads/chat-${s}.json`, import.meta.url))]),
+  cases.map((s) => [s, readFileSync(new URL(`./payloads/chat-${s}.json`, import.meta.url))]),
 )
 
 console.log(`# opencode-go-policy engine benchmark`)
@@ -149,14 +152,19 @@ console.log(`- mask: "${MASK}", stream chunk: 64KB\n`)
 
 const rows = []
 const correctness = []
-for (const size of sizes) {
+for (const size of cases) {
   const body = payloads[size]
   const bodyStr = body.toString("utf8")
 
   const wasmFullOut = redactAll(body)
   const wasmStreamOut = redactStream(body, 65536)
   const streamEqualsFull = wasmStreamOut.equals(wasmFullOut)
-  correctness.push({ size, streamEqualsFull, redactions: countMasks(wasmFullOut) })
+  const redactions = countMasks(wasmFullOut)
+  const isClean = size.endsWith("-clean")
+  if (isClean && (redactions !== 0 || !wasmFullOut.equals(body))) {
+    throw new Error(`clean payload ${size}: expected 0 redactions and identical output, got ${redactions}`)
+  }
+  correctness.push({ size, streamEqualsFull, redactions })
 
   const jsOut = js15pass(bodyStr)
   const jsCombOut = jsCombinedPass(bodyStr)

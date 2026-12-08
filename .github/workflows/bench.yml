@@ -22,12 +22,17 @@ jobs:
         run: |
           node benchmark/gen-rules-txt.mjs
           node benchmark/gen-payload.mjs
+          node benchmark/gen-payload.mjs --clean
       - name: run benchmark
         run: node benchmark/bench.mjs | tee benchmark-results-node.md
       - uses: actions/upload-artifact@v4
         with:
           name: benchmark-results-node
           path: benchmark-results-node.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: policy-engine-wasm
+          path: engine/target/wasm32-unknown-unknown/release/policy_engine.wasm
 
   bench-workers:
     name: benchmark (real Workers edge CPU)
@@ -52,6 +57,7 @@ jobs:
         run: |
           node benchmark/gen-rules-txt.mjs
           node benchmark/gen-payload.mjs
+          node benchmark/gen-payload.mjs --clean
       - name: deploy throwaway worker
         if: env.CF_TOKEN != ''
         env:
