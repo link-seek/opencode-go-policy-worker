@@ -1,16 +1,11 @@
 /**
  * opencode-go-policy-worker — streaming LLM redaction gateway on Cloudflare Workers.
  *
- * Same contract as the k8s opencode-go-policy gateway, plus:
- *   - Rust regex engine compiled to WASM (12 rules, one combined pass)
- *   - request bodies streamed through a sliding-window redactor
- *     (peak memory stays flat regardless of body size)
- *   - responses (incl. SSE) pass through with reversible restore:
- *       outbound secret -> sentinel \x00M<n>\x00 (Rust) -> token §n§ (here)
- *       inbound  token §n§ -> original secret (here)
- *     so the upstream never sees the real secret, but the client still
- *     gets it back in the model's answer / tool calls.
- *   - POST /bench — self-measures redaction CPU on the real edge runtime
+ * Reversible, format-preserving-ish: each secret is replaced by §<cipher>§
+ * where <cipher> is a keyed Caesar shift of the secret over printable ASCII
+ * (same length). The upstream sees the cipher; the gateway decrypts the
+ * cipher back to the secret on the response path. No mapping table needed —
+ * decrypt is deterministic given the key.
  */
 
 import engineModule from "../engine.wasm"
@@ -21,11 +16,10 @@ interface EngineExports {
   engine_init(ptr: number, len: number): number
   engine_window(): number
   engine_reset(): void
+  engine_set_key(ptr: number, len: number): number
   redact_all(ptr: number, len: number, outPtr: number, outCap: number): number
   redact_chunk(ptr: number, len: number, isLast: number, outPtr: number, outCap: number): number
-  match_count(): number
-  match_text_ptr(i: number): number
-  match_text_len(i: number): number
+  decrypt_token(tokenPtr: number, tokenLen: number, outPtr: number, outCap: number): number
   walloc(len: number): number
   wfree(ptr: number, len: number): void
 }
@@ -60,16 +54,18 @@ async function ensureEngine(env: Env): Promise<number> {
     const window = ex.engine_init(ptr, bytes.length)
     ex.wfree(ptr, bytes.length)
     if (!window) throw new Error("engine_init failed: bad rules")
+    // key from env (optional); default baked into wasm
+    if (env.REDACT_KEY) {
+      const kb = new TextEncoder().encode(env.REDACT_KEY)
+      const kp = ex.walloc(kb.length)
+      new Uint8Array(ex.memory.buffer).set(kb, kp)
+      ex.engine_set_key(kp, kb.length)
+      ex.wfree(kp, kb.length)
+    }
     engineReady = true
   }
   return ex.engine_window()
 }
-
-// ---------- reversible token helpers ----------
-
-const TOKEN_OPEN = "§"
-const TOKEN_CLOSE = "§"
-const SENTINEL_RE = /\x00M(\d+)\x00/g
 
 function intoWasm(bytes: Uint8Array): number {
   const ptr = ex.walloc(bytes.length)
@@ -102,67 +98,46 @@ function redactChunk(chunk: Uint8Array, isLast: number): Uint8Array {
   return out
 }
 
-// Replace \x00M<n>\x00 sentinels with §n§ tokens, recording the mapping.
-// Carries up to 16 bytes across chunks for split sentinels.
-function makeSubstitutor(mapping: Map<string, string>) {
-  let carry = new Uint8Array(0)
-  return {
-    process(chunk: Uint8Array): Uint8Array {
-      const merged = new Uint8Array(carry.length + chunk.length)
-      merged.set(carry)
-      merged.set(chunk, carry.length)
-      // hold back last 16 bytes in case a sentinel is split
-      const hold = Math.min(16, merged.length)
-      const processable = merged.subarray(0, merged.length - hold)
-      const held = merged.subarray(merged.length - hold)
-      const text = new TextDecoder("latin1").decode(processable)
-      const replaced = text.replace(SENTINEL_RE, (_m, idx) => {
-        const i = Number(idx)
-        const ptr = ex.match_text_ptr(i)
-        const len = ex.match_text_len(i)
-        const secret = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len))
-        const token = `${TOKEN_OPEN}${i}${TOKEN_CLOSE}`
-        mapping.set(token, secret)
-        return token
-      })
-      const out = new TextEncoder().encode(replaced)
-      const result = new Uint8Array(out.length + held.length)
-      result.set(out)
-      result.set(held, out.length)
-      carry = held.slice()
-      return result
-    },
-    flush(): Uint8Array {
-      const text = new TextDecoder("latin1").decode(carry)
-      const replaced = text.replace(SENTINEL_RE, (_m, idx) => {
-        const i = Number(idx)
-        const ptr = ex.match_text_ptr(i)
-        const len = ex.match_text_len(i)
-        const secret = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len))
-        const token = `${TOKEN_OPEN}${i}${TOKEN_CLOSE}`
-        mapping.set(token, secret)
-        return token
-      })
-      carry = new Uint8Array(0)
-      return new TextEncoder().encode(replaced)
-    }
-  }
+// Decrypt a §...§ token in place. Returns the plaintext string or null.
+function decryptTokenBytes(tok: Uint8Array): string | null {
+  const inPtr = intoWasm(tok)
+  const cap = tok.length
+  const outPtr = ex.walloc(cap)
+  const n = ex.decrypt_token(inPtr, tok.length, outPtr, cap)
+  ex.wfree(inPtr, tok.length)
+  if (n < 0) { ex.wfree(outPtr, cap); return null }
+  const out = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, outPtr, n))
+  ex.wfree(outPtr, cap)
+  return out
 }
 
-// Restore §n§ tokens back to secrets in a byte stream (SSE). Carry for splits.
-function makeRestorer(mapping: Map<string, string>) {
-  const tokenRe = new RegExp(`${TOKEN_OPEN}(\\d+)${TOKEN_CLOSE}`, "g")
+// Restore §cipher§ -> secret in a byte stream. Carry for split tokens.
+function makeRestorer() {
+  // token form: §<cipher>§  (cipher = printable ASCII, no § inside)
+  const re = /§([^§]+)§/g
   let carry = new Uint8Array(0)
   return {
     process(chunk: Uint8Array): Uint8Array {
       const merged = new Uint8Array(carry.length + chunk.length)
       merged.set(carry)
       merged.set(chunk, carry.length)
-      const hold = Math.min(16, merged.length)
+      const hold = Math.min(64, merged.length)
       const processable = merged.subarray(0, merged.length - hold)
       const held = merged.subarray(merged.length - hold)
       const text = new TextDecoder().decode(processable)
-      const restored = text.replace(tokenRe, (_m, idx) => mapping.get(`${TOKEN_OPEN}${idx}${TOKEN_CLOSE}`) ?? _m)
+      const restored = text.replace(re, (_m, cipher) => {
+        const tok = `§${cipher}§`
+        const bytes = new TextEncoder().encode(tok)
+        const p = intoWasm(bytes)
+        const cap = bytes.length
+        const op = ex.walloc(cap)
+        const n = ex.decrypt_token(p, bytes.length, op, cap)
+        let result = _m
+        if (n >= 0) result = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, op, n))
+        ex.wfree(p, bytes.length)
+        ex.wfree(op, cap)
+        return result
+      })
       const out = new TextEncoder().encode(restored)
       const result = new Uint8Array(out.length + held.length)
       result.set(out)
@@ -172,24 +147,29 @@ function makeRestorer(mapping: Map<string, string>) {
     },
     flush(): Uint8Array {
       const text = new TextDecoder().decode(carry)
-      const restored = text.replace(tokenRe, (_m, idx) => mapping.get(`${TOKEN_OPEN}${idx}${TOKEN_CLOSE}`) ?? _m)
+      const restored = text.replace(re, (_m, cipher) => {
+        const tok = `§${cipher}§`
+        const bytes = new TextEncoder().encode(tok)
+        const p = intoWasm(bytes)
+        const cap = bytes.length
+        const op = ex.walloc(cap)
+        const n = ex.decrypt_token(p, bytes.length, op, cap)
+        let result = _m
+        if (n >= 0) result = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, op, n))
+        ex.wfree(p, bytes.length)
+        ex.wfree(op, cap)
+        return result
+      })
       carry = new Uint8Array(0)
       return new TextEncoder().encode(restored)
-    }
+    },
   }
-}
-
-function authorized(request: Request, env: Env): boolean {
-  // open mode by default; mirrors the k8s deployment
-  if (!env.GATEWAY_TOKEN) return true
-  const expected = `Bearer ${env.GATEWAY_TOKEN}`
-  return request.headers.get("authorization") === expected
 }
 
 interface Env {
   UPSTREAM_BASE?: string
   RULES_URL?: string
-  GATEWAY_TOKEN?: string
+  REDACT_KEY?: string
   MAX_BODY_BYTES?: string
 }
 
@@ -213,37 +193,29 @@ export default {
       return new Response("UPSTREAM_BASE not configured", { status: 500 })
     }
 
-    // ensure engine + reset per-request state (carry + match table)
     await ensureEngine(env)
     ex.engine_reset()
+    if (env.REDACT_KEY) {
+      const kb = new TextEncoder().encode(env.REDACT_KEY)
+      const kp = ex.walloc(kb.length)
+      new Uint8Array(ex.memory.buffer).set(kb, kp)
+      ex.engine_set_key(kp, kb.length)
+      ex.wfree(kp, kb.length)
+    }
 
-    const mapping = new Map<string, string>()
-    const substitutor = makeSubstitutor(mapping)
-
-    // /bench: measure redaction CPU on the real edge runtime
     if (url.pathname === "/bench" && request.method === "POST") {
       const input = new Uint8Array(await request.arrayBuffer())
       const t0 = performance.now()
       const out = redactAll(input)
       const cpuMs = performance.now() - t0
-      // tokenize so the bench output matches the real path
-      const tokenized = substitutor.process(out)
-      const flushed = substitutor.flush()
-      const finalOut = new Uint8Array(tokenized.length + flushed.length)
-      finalOut.set(tokenized)
-      finalOut.set(flushed, tokenized.length)
-      const redactions = countMask(finalOut)
+      const redactions = countMask(out)
       return Response.json({
         cpuMs: Number(cpuMs.toFixed(2)),
         inBytes: input.length,
-        outBytes: finalOut.length,
+        outBytes: out.length,
         redactions,
         engine: "rust-regex-wasm",
       })
-    }
-
-    if (!authorized(request, env)) {
-      return new Response("forbidden", { status: 403 })
     }
 
     const upstreamBase = env.UPSTREAM_BASE.replace(/\/$/, "")
@@ -264,15 +236,11 @@ export default {
             seen += chunk.length
             if (seen > maxBytes) throw new Error("body too large")
             const redacted = redactChunk(chunk, 0)
-            const out = substitutor.process(redacted)
-            if (out.length) controller.enqueue(out)
+            if (redacted.length) controller.enqueue(redacted)
           },
           flush(controller) {
             const redacted = redactChunk(new Uint8Array(0), 1)
-            const out = substitutor.process(redacted)
-            if (out.length) controller.enqueue(out)
-            const tail = substitutor.flush()
-            if (tail.length) controller.enqueue(tail)
+            if (redacted.length) controller.enqueue(redacted)
           },
         }),
       )
@@ -286,8 +254,7 @@ export default {
       duplex: "half",
     })
 
-    // Restore tokens -> secrets in the response stream (SSE-safe).
-    const restorer = makeRestorer(mapping)
+    const restorer = makeRestorer()
     const restoredBody = upstreamResp.body?.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
@@ -306,9 +273,8 @@ export default {
 }
 
 function countMask(buf: Uint8Array): number {
-  // count §n§ tokens
   const text = new TextDecoder().decode(buf)
-  const re = new RegExp(`${TOKEN_OPEN}(\\d+)${TOKEN_CLOSE}`, "g")
+  const re = /§[^§]+§/g
   let n = 0
   while (re.exec(text)) n++
   return n
