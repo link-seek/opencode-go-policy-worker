@@ -90,7 +90,7 @@ pub unsafe extern "C" fn engine_reset() {
 /// Cipher alphabet: printable ASCII minus '|' (marker delimiter) and the two
 /// JSON-special chars '"' and '\\'. Secrets never contain these, and the
 /// cipher output is JSON-safe without escaping.
-const ALPHA: &[u8] = b" !#\$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{}~";
+const ALPHA: &[u8] = b" !#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{}~";
 
 fn alpha_index(b: u8) -> Option<usize> {
     ALPHA.iter().position(|&c| c == b)
