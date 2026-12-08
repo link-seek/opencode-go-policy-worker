@@ -126,8 +126,7 @@ function makeRestorer() {
       const held = merged.subarray(merged.length - hold)
       const text = new TextDecoder().decode(processable)
       const restored = text.replace(re, (_m, cipher) => {
-        const tok = `§${cipher}§`
-        const bytes = new TextEncoder().encode(tok)
+        const bytes = new TextEncoder().encode(_m) // _m is |cipher|
         const p = intoWasm(bytes)
         const cap = bytes.length
         const op = ex.walloc(cap)
@@ -148,8 +147,7 @@ function makeRestorer() {
     flush(): Uint8Array {
       const text = new TextDecoder().decode(carry)
       const restored = text.replace(re, (_m, cipher) => {
-        const tok = `§${cipher}§`
-        const bytes = new TextEncoder().encode(tok)
+        const bytes = new TextEncoder().encode(_m) // _m is |cipher|
         const p = intoWasm(bytes)
         const cap = bytes.length
         const op = ex.walloc(cap)
