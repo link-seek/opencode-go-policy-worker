@@ -107,7 +107,7 @@ function js15pass(str) {
   _jsCounter = 0
   let out = str
   for (const re of jsRegexes) {
-    out = out.replace(re, () => `§M${_jsCounter++}§`)
+    out = out.replace(re, () => `|REDACTED|`)
   }
   return out
 }
