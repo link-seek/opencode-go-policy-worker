@@ -9,7 +9,10 @@ rules = [
 ]
 
 [vars]
-# UPSTREAM_BASE = "https://opencode.ai/zen/go/v1"
-# GATEWAY_TOKEN = "set-me"
+# UPSTREAM_BASE = "https://opencode.ai/inference/go/openai/v1"
 # RULES_URL = "https://pub-xxx.r2.dev/rules.json"
 MAX_BODY_BYTES = "20971520"
+
+# NOTE: no gateway auth by design — Authorization is passed through to the
+# upstream (mirrors the k8s gateway). Abuse control = Cloudflare rate
+# limiting rules on this route, configured in the dashboard (not in code).
