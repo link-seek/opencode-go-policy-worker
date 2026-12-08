@@ -107,7 +107,7 @@ function js15pass(str) {
   _jsCounter = 0
   let out = str
   for (const re of jsRegexes) {
-    out = out.replace(re, () => `\x00M${_jsCounter++}\x00`)
+    out = out.replace(re, () => `§M${_jsCounter++}§`)
   }
   return out
 }
@@ -139,19 +139,10 @@ function measure(fn, { warmup = 2, runs = 5 }) {
 
 const countMasks = (buf) => {
   const s = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
-  // sentinel form: \x00M<n>\x00  (reversible token placeholder)
+  const text = new TextDecoder().decode(s)
+  const re = new RegExp("§M(\\d+)§", "g")
   let count = 0
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === 0) {
-      // find closing NUL
-      let j = i + 1
-      if (j < s.length && s[j] === 0x4d) { // 'M'
-        j++
-        while (j < s.length && s[j] >= 0x30 && s[j] <= 0x39) j++
-        if (j < s.length && s[j] === 0) count++
-      }
-    }
-  }
+  while (re.exec(text)) count++
   return count
 }
 
