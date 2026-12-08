@@ -34,6 +34,8 @@ jobs:
           node benchmark/gen-rules-txt.mjs
           node benchmark/gen-payload.mjs
           node benchmark/gen-payload.mjs --clean
+      - name: anchor soundness gate
+        run: node benchmark/check-anchors.mjs
       - name: run benchmark
         run: node benchmark/bench.mjs | tee benchmark-results-node.md
       - name: A/B baseline vs candidate
