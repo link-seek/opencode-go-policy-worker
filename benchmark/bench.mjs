@@ -161,8 +161,12 @@ for (const size of cases) {
   const streamEqualsFull = wasmStreamOut.equals(wasmFullOut)
   const redactions = countMasks(wasmFullOut)
   const isClean = size.endsWith("-clean")
-  if (isClean && (redactions !== 0 || !wasmFullOut.equals(body))) {
-    throw new Error(`clean payload ${size}: expected 0 redactions and identical output, got ${redactions}`)
+  // NOTE: payloads literally contain `***` inside code samples (266x in
+  // 1MB-clean), so mask counting is inflated by pre-existing masks. The
+  // clean gate is therefore byte-equality: with no triggers the engine
+  // must return the input untouched.
+  if (isClean && !wasmFullOut.equals(body)) {
+    throw new Error(`clean payload ${size}: output differs from input`)
   }
   correctness.push({ size, streamEqualsFull, redactions })
 
@@ -180,7 +184,7 @@ for (const size of cases) {
     rows.push({ size, engine, ...m })
   }
   console.log(
-    `${size}: js15=${countMasks(jsOut)} jsComb=${countMasks(jsCombOut)} wasm=${countMasks(wasmFullOut)} redactions | stream===full: ${streamEqualsFull}`,
+    `${size}: js15=${countMasks(jsOut)} jsComb=${countMasks(jsCombOut ?? "")} wasm=${countMasks(wasmFullOut)} redactions | stream===full: ${streamEqualsFull}`,
   )
 }
 
