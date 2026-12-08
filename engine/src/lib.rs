@@ -5,24 +5,18 @@
 //! ruleset is applied in ONE pass over the input (Rust `regex` builds
 //! literal prefilters for branches that have them).
 //!
-//! Streaming contract (`redact_chunk`): the engine keeps an internal carry
-//! buffer. Callers feed arbitrary-sized chunks; the engine emits every byte
-//! that can no longer start a new match, holding back the last
-//! `window - 1` bytes until the final chunk (`is_last = 1`).
-//! Output across all chunks equals `redact_all` on the concatenation.
-//!
-//! Reversible mode: every match is replaced by a sentinel
-//! `\x00M<n>\x00` (n = global match index for this request) instead of the
-//! fixed `***` mask. The caller reads the matched substrings back through
-//! `match_count` / `match_text_ptr` / `match_text_len` and substitutes its
-//! own reversible token (e.g. `§n§`), storing the secret<->token mapping.
-//! `***` is kept as the mask only for callers that do not use the mapping.
+//! Reversible mode: every match is replaced by a format-preserving cipher
+//! of the SAME length, wrapped in `§...§` so the gateway can locate it on
+//! the response path and decrypt it back. The cipher is a keyed Caesar
+//! shift over printable ASCII (95 symbols); the key comes from
+//! `engine_set_key` (or a built-in default for dev/test). Deterministic,
+//! so identical secrets -> identical ciphertext -> upstream prefix cache
+//! still hits.
 
 use regex::bytes::Regex;
 use std::cell::RefCell;
 
-const MASK: &[u8] = b"***";
-const SENTINEL_PREFIX: u8 = 0x00;
+const DEFAULT_KEY: &[u8] = b"opencode-go-policy-2026";
 
 struct Engine {
     re: Regex,
@@ -32,9 +26,18 @@ struct Engine {
 thread_local! {
     static ENGINE: RefCell<Option<Engine>> = RefCell::new(None);
     static CARRY: RefCell<Vec<u8>> = RefCell::new(Vec::new());
-    // Reversible-mode state, cleared by engine_reset / engine_init.
-    static MATCH_TEXTS: RefCell<Vec<Vec<u8>>> = RefCell::new(Vec::new());
-    static MATCH_COUNTER: RefCell<usize> = RefCell::new(0);
+    static KEY: RefCell<Vec<u8>> = RefCell::new(DEFAULT_KEY.to_vec());
+}
+
+/// Set the FPE key (any non-empty bytes). Returns 1 on success.
+#[no_mangle]
+pub unsafe extern "C" fn engine_set_key(key_ptr: *const u8, key_len: usize) -> u32 {
+    if key_len == 0 {
+        return 0;
+    }
+    let data = std::slice::from_raw_parts(key_ptr, key_len);
+    KEY.with(|k| *k.borrow_mut() = data.to_vec());
+    1
 }
 
 /// Initialize with rules (lines of `maxLen<TAB>pattern`, UTF-8).
@@ -63,8 +66,7 @@ pub unsafe extern "C" fn engine_init(rules_ptr: *const u8, rules_len: usize) -> 
     match Regex::new(&combined) {
         Ok(re) => {
             ENGINE.with(|e| *e.borrow_mut() = Some(Engine { re, window }));
-            MATCH_TEXTS.with(|t| t.borrow_mut().clear());
-            MATCH_COUNTER.with(|c| *c.borrow_mut() = 0);
+            CARRY.with(|c| c.borrow_mut().clear());
             window as u32
         }
         Err(_) => 0,
@@ -81,52 +83,48 @@ pub unsafe extern "C" fn engine_window() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn engine_reset() {
     CARRY.with(|c| c.borrow_mut().clear());
-    MATCH_TEXTS.with(|t| t.borrow_mut().clear());
-    MATCH_COUNTER.with(|c| *c.borrow_mut() = 0);
 }
 
-/// Number of matches recorded for the current request.
-#[no_mangle]
-pub unsafe extern "C" fn match_count() -> u32 {
-    MATCH_TEXTS.with(|t| t.borrow().len() as u32)
-}
-
-/// Pointer to the i-th matched substring (valid until next redact call).
-#[no_mangle]
-pub unsafe extern "C" fn match_text_ptr(i: u32) -> *const u8 {
-    MATCH_TEXTS.with(|t| {
-        let t = t.borrow();
-        t.get(i as usize).map(|v| v.as_ptr()).unwrap_or(std::ptr::null())
-    })
-}
-
-/// Length of the i-th matched substring.
-#[no_mangle]
-pub unsafe extern "C" fn match_text_len(i: u32) -> u32 {
-    MATCH_TEXTS.with(|t| {
-        let t = t.borrow();
-        t.get(i as usize).map(|v| v.len() as u32).unwrap_or(0)
-    })
-}
-
-fn next_match_id() -> usize {
-    MATCH_COUNTER.with(|c| {
-        let mut c = c.borrow_mut();
-        let id = *c;
-        *c += 1;
-        id
-    })
-}
-
-fn push_sentinel(out: &mut Vec<u8>, id: usize) {
-    // Emit the reversible token directly as UTF-8 text: §M<id>§
-    // (U+00A7 = 0xC2 0xA7). The upstream sees this placeholder, never the
-    // real secret; the gateway restores it on the response path.
-    out.extend_from_slice("§M".as_bytes());
-    for b in id.to_string().bytes() {
-        out.push(b);
+/// Format-preserving cipher over printable ASCII (95 symbols).
+/// Returns ciphertext bytes (same length as input).
+fn fpe_encrypt(plain: &[u8]) -> Vec<u8> {
+    let key = KEY.with(|k| k.borrow().clone());
+    let mut out = Vec::with_capacity(plain.len());
+    for (i, &b) in plain.iter().enumerate() {
+        if b >= 0x20 && b <= 0x7E {
+            let k = key[i % key.len()];
+            let idx = (b - 0x20) as usize;
+            let shift = (k as usize) % 95;
+            out.push(((idx + shift) % 95) as u8 + 0x20);
+        } else {
+            out.push(b); // pass through non-printable (shouldn't happen for secrets)
+        }
     }
-    out.extend_from_slice("§".as_bytes());
+    out
+}
+
+fn fpe_decrypt(cipher: &[u8]) -> Vec<u8> {
+    let key = KEY.with(|k| k.borrow().clone());
+    let mut out = Vec::with_capacity(cipher.len());
+    for (i, &b) in cipher.iter().enumerate() {
+        if b >= 0x20 && b <= 0x7E {
+            let k = key[i % key.len()];
+            let idx = (b - 0x20) as usize;
+            let shift = (k as usize) % 95;
+            out.push(((idx + 95 - shift) % 95) as u8 + 0x20);
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn push_token(out: &mut Vec<u8>, cipher: &[u8]) {
+    out.push(0xC2);
+    out.push(0xA7); // §
+    out.extend_from_slice(cipher);
+    out.push(0xC2);
+    out.push(0xA7); // §
 }
 
 /// Redact a complete buffer. Returns output length, or -1 (no engine), -2 (out too small).
@@ -140,9 +138,8 @@ pub unsafe extern "C" fn redact_all(ptr: *const u8, len: usize, out_ptr: *mut u8
         let mut last = 0;
         for m in engine.re.find_iter(input) {
             out.extend_from_slice(&input[last..m.start()]);
-            let id = next_match_id();
-            MATCH_TEXTS.with(|t| t.borrow_mut().push(input[m.start()..m.end()].to_vec()));
-            push_sentinel(&mut out, id);
+            let cipher = fpe_encrypt(&input[m.start()..m.end()]);
+            push_token(&mut out, &cipher);
             last = m.end();
         }
         out.extend_from_slice(&input[last..]);
@@ -187,9 +184,8 @@ pub unsafe extern "C" fn redact_chunk(
                     break;
                 }
                 out.extend_from_slice(&carry[last..m.start()]);
-                let id = next_match_id();
-                MATCH_TEXTS.with(|t| t.borrow_mut().push(carry[m.start()..m.end()].to_vec()));
-                push_sentinel(&mut out, id);
+                let cipher = fpe_encrypt(&carry[m.start()..m.end()]);
+                push_token(&mut out, &cipher);
                 last = m.end();
             }
             out.extend_from_slice(&carry[last..cut]);
@@ -204,6 +200,24 @@ pub unsafe extern "C" fn redact_chunk(
     }
     std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out.len());
     out.len() as i32
+}
+
+/// Decrypt a `§cipher§` token. Returns plaintext length, or -1 on error.
+/// `token_ptr` must point at the full `§...§` including delimiters.
+#[no_mangle]
+pub unsafe extern "C" fn decrypt_token(token_ptr: *const u8, token_len: usize, out_ptr: *mut u8, out_cap: usize) -> i32 {
+    let data = std::slice::from_raw_parts(token_ptr, token_len);
+    // strip § delimiters (0xC2 0xA7)
+    if data.len() < 4 || data[0] != 0xC2 || data[1] != 0xA7 || data[data.len() - 2] != 0xC2 || data[data.len() - 1] != 0xA7 {
+        return -1;
+    }
+    let cipher = &data[2..data.len() - 2];
+    let plain = fpe_decrypt(cipher);
+    if plain.len() > out_cap {
+        return -2;
+    }
+    std::ptr::copy_nonoverlapping(plain.as_ptr(), out_ptr, plain.len());
+    plain.len() as i32
 }
 
 /// Allocate `len` bytes inside WASM linear memory.
